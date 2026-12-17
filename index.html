@@ -86,7 +86,11 @@
       const statusEl = $("status");
 
       // Prefer MP4 where Chrome supports it, fall back to WebM.
+      // avc3 (not avc1) keeps the H.264 parameter sets in-band, so the file
+      // survives the capture size changing mid-recording, which tab capture
+      // does. With avc1 that produces a decode error after the first frame.
       const MIME_TYPES = [
+        "video/mp4;codecs=avc3,mp4a.40.2",
         "video/mp4;codecs=avc1,mp4a.40.2",
         "video/mp4",
         "video/webm;codecs=vp9,opus",
@@ -96,6 +100,7 @@
 
       let recorder;
       let streams = [];
+      let audioCtx;
       let chunks = [];
       let timer;
 
@@ -120,18 +125,26 @@
             tracks.push(...mic.getAudioTracks());
           }
 
-          // MediaRecorder only records one audio track, so mix them if needed.
+          // Route audio through an AudioContext: it mixes multiple sources into
+          // the single track MediaRecorder supports. A silent tab sends no
+          // audio samples, and MediaRecorder stalls waiting for them, leaving
+          // an unplayable file frozen on the first frame. A muted oscillator
+          // keeps samples flowing even when every real source is quiet.
           const audioTracks = tracks.filter((t) => t.kind === "audio");
-          let finalTracks = tracks.filter((t) => t.kind === "video");
-          if (audioTracks.length > 1) {
-            const ctx = new AudioContext();
-            const dest = ctx.createMediaStreamDestination();
+          const finalTracks = tracks.filter((t) => t.kind === "video");
+          if (audioTracks.length) {
+            audioCtx = new AudioContext();
+            await audioCtx.resume();
+            const dest = audioCtx.createMediaStreamDestination();
             audioTracks.forEach((t) =>
-              ctx.createMediaStreamSource(new MediaStream([t])).connect(dest),
+              audioCtx.createMediaStreamSource(new MediaStream([t])).connect(dest),
             );
+            const keepAlive = audioCtx.createOscillator();
+            const mute = audioCtx.createGain();
+            mute.gain.value = 0;
+            keepAlive.connect(mute).connect(dest);
+            keepAlive.start();
             finalTracks.push(...dest.stream.getAudioTracks());
-          } else {
-            finalTracks.push(...audioTracks);
           }
 
           const stream = new MediaStream(finalTracks);
@@ -175,6 +188,8 @@
         clearInterval(timer);
         streams.forEach((s) => s.getTracks().forEach((t) => t.stop()));
         streams = [];
+        audioCtx?.close();
+        audioCtx = undefined;
         startBtn.disabled = false;
         stopBtn.disabled = true;
         micBox.disabled = false;
